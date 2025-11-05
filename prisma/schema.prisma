@@ -1,0 +1,302 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ==================== Core Users & Orgs ====================
+
+model User {
+  id            String   @id @default(cuid())
+  email         String   @unique
+  name          String?
+  passwordHash  String?  // For credential-based auth
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  
+  memberships   OrgMembership[]
+  auditLogs     AuditLog[]
+}
+
+model Org {
+  id            String   @id @default(cuid())
+  name          String
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  
+  memberships        OrgMembership[]
+  receiverProfile    ReceiverProfile?
+  contacts           Contact[]
+  contracts          Contract[]
+  dealLogs           DealLog[] @relation("OrgDealLogs")
+  haloLinks          HaloLink[]
+  dealsAsReceiver    Deal[] @relation("ReceiverOrg")
+  dealsAsFinder      Deal[] @relation("FinderOrg")
+  billing            BillingAccount?
+  auditLogs          AuditLog[]
+}
+
+model OrgMembership {
+  id        String   @id @default(cuid())
+  userId    String
+  orgId     String
+  role      String   // "OWNER" | "ADMIN" | "MEMBER"
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  org       Org      @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  
+  @@unique([userId, orgId])
+  @@index([orgId])
+}
+
+// ==================== Receiver Configuration ====================
+
+model ReceiverProfile {
+  id                    String   @id @default(cuid())
+  orgId                 String   @unique
+  lanesAllowed          Json     // e.g. ["CRE","B2B","LAW","RIA","RESIDENTIAL_RE"]
+  defaultState          String?
+  policyFlags           Json?    // e.g. { forceRecordOnlyResidential: true, requireCDAForBrokerSplit: true }
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+  
+  org                   Org      @relation(fields: [orgId], references: [id], onDelete: Cascade)
+}
+
+// ==================== Contacts (Finder Profiles) ====================
+
+model Contact {
+  id            String   @id @default(cuid())
+  orgId         String   // Org that created/owns this contact
+  name          String   // Full name
+  email         String   // Email address
+  phone         String   // Phone number
+  company       String?  // Company name
+  title         String?  // Job title
+  photoUrl      String?  // Avatar or profile photo URL
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  
+  org           Org      @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  dealLogs      DealLog[]
+  
+  @@index([orgId])
+  @@index([email])
+  @@unique([orgId, email]) // Can't have duplicate emails per org
+}
+
+// ==================== Contracts (Template Contracts) ====================
+
+model Contract {
+  id            String   @id @default(cuid())
+  orgId         String   // Org that created/owns this contract
+  name          String   // Contract template name (e.g., "Standard NDA", "Finder Agreement")
+  description   String?  // Optional description of contract usage
+  content       String   // Full contract text/HTML content with {{variable}} placeholders
+  
+  // Template support
+  isTemplate    Boolean  @default(false) // Is this a premade template?
+  variables     Json?    // e.g., { "commissionPct": 2.5, "commissionAmount": 5000, "finderName": "...", "recipientName": "..." }
+  
+  // For filtering/categorization
+  lane          String?  // Industry lane (CRE, B2B, LAW, RIA, RESIDENTIAL_RE, OTHER)
+  state         String?  // State/Province (optional - if state-specific)
+  
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  
+  org           Org      @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  haloLinks     HaloLink[]
+  
+  @@index([orgId])
+  @@index([lane])
+  @@index([isTemplate])
+  @@unique([orgId, name]) // Can't have duplicate contract names per org
+}
+
+// ==================== Deal Logs (Contact-specific Deal Tracking) ====================
+
+model DealLog {
+  id            String   @id @default(cuid())
+  contactId     String   // The contact/finder this deal came from
+  orgId         String   // The org receiving/creating this deal
+  haloLinkId    String?  // Link to the HaloLink that created this deal
+  
+  // Deal details
+  status        String   // "PENDING"|"WON"|"LOST"|"CANCELLED"
+  lane          String?  // Industry lane (CRE, B2B, LAW, etc)
+  state         String?  // State/Province
+  recipientName String?  // Who it was sent to
+  recipientEmail String? // Email recipient
+  
+  // Deal amount & commission
+  dealAmount    Float?   // Total deal value
+  commission    Float?   // Commission earned (or expected if pending)
+  commissionPct Float?   // Commission percentage (e.g., 0.05 for 5%)
+  
+  // Tracking
+  notes         String?  // Internal notes about the deal
+  sentAt        DateTime @default(now())
+  wonAt         DateTime? // When deal was marked as won
+  
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  
+  contact       Contact  @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  org           Org      @relation("OrgDealLogs", fields: [orgId], references: [id], onDelete: Cascade)
+  haloLink      HaloLink? @relation("DealLogLinks", fields: [haloLinkId], references: [id], onDelete: SetNull)
+  
+  @@index([contactId])
+  @@index([orgId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+// ==================== Halo Links (Public Intros) ====================
+
+model HaloLink {
+  id             String   @id @default(cuid())
+  slug           String   @unique
+  lane           String   // "CRE"|"B2B"|"LAW"|"RIA"|"RESIDENTIAL_RE"|"OTHER"
+  state          String   // for rules evaluation
+  receiverOrgId  String
+  finderDisplay  String   // e.g. "John's Team @ ABC Ventures"
+  
+  // Recipient info (who receives the link)
+  recipientName  String
+  recipientEmail String
+  recipientPhone String?
+  
+  // Finder info (who is being introduced - the contact being shared)
+  finderName     String   // Full name
+  finderEmail    String   // Email for warm intro
+  finderPhone    String   // Phone for vCard
+  finderCompany  String?  // Company name
+  finderTitle    String?  // Job title
+  
+  // Contract attachment
+  contractId     String?  // Optional attached contract template
+  
+  // Flow control
+  termsJson      Json     // compact terms for e-sign template
+  status         String   // "SENT"|"ACCEPTED"|"EXPIRED"
+  sendWarmIntro  Boolean  @default(true) // Send email to finder?
+  
+  // HighLevel integration
+  hlTemplateId   String?  // HighLevel template ID
+  hlDocumentId   String?  // HighLevel document ID
+  publicLink     String?  // HighLevel public link to sign
+  
+  // Signature tracking
+  signedAt       DateTime? // When recipient signed
+  signerEmail    String?  // Who signed it (should match recipientEmail)
+  
+  expiresAt      DateTime?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  
+  receiverOrg    Org      @relation(fields: [receiverOrgId], references: [id], onDelete: Cascade)
+  contract       Contract? @relation(fields: [contractId], references: [id], onDelete: SetNull)
+  deals          Deal[]
+  dealLogs       DealLog[] @relation("DealLogLinks")
+  
+  @@index([slug])
+  @@index([receiverOrgId])
+  @@index([status])
+}
+
+// ==================== Deals (Transactions) ====================
+
+model Deal {
+  id                 String   @id @default(cuid())
+  code               String   @unique // e.g. "DL-2025-001-ABC"
+  haloLinkId         String?
+  lane               String   // resolved lane at creation
+  state              String   // for rules
+  finderOrgId        String?
+  receiverOrgId      String
+  status             String   // "INTRO_SUBMITTED"|"AWAIT_ACCEPT"|"ACCEPTED"|"PROOF_NEEDED"|"PAID"|"MARK_PAID"|"DISPUTED"
+  
+  // Compensation
+  compModel          String   // "SUCCESS"|"REV_SHARE"|"FLAT"|"RECORD_ONLY"|"BROKER_SPLIT"
+  compParams         Json?    // { commissionPct, finderSharePct, hlFeePct, cap, amount, ... }
+  
+  // Compliance
+  recordOnly         Boolean  @default(false)
+  recordOnlyCategory String?  // "RESPA"|"HEALTHCARE"|"SECURITIES"|"RESIDENTIAL_RE"|"OTHER"
+  rulesEvaluation    Json?    // { mode, reason, guards[] }
+  
+  // E-Sign & Proof
+  hlDocumentId       String?
+  
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+  
+  haloLink           HaloLink? @relation(fields: [haloLinkId], references: [id], onDelete: SetNull)
+  finderOrg          Org?      @relation("FinderOrg", fields: [finderOrgId], references: [id], onDelete: SetNull)
+  receiverOrg        Org       @relation("ReceiverOrg", fields: [receiverOrgId], references: [id], onDelete: Cascade)
+  evidence           Evidence[]
+  auditLogs          AuditLog[]
+  
+  @@index([receiverOrgId])
+  @@index([finderOrgId])
+  @@index([status])
+  @@index([lane])
+}
+
+// ==================== Evidence Vault ====================
+
+model Evidence {
+  id        String   @id @default(cuid())
+  dealId    String
+  kind      String   // "CDA"|"INVOICE"|"SIGN_PAYMENT_RECEIPT"|"OTHER"
+  fileUrl   String   // Supabase Storage URL
+  fileName  String
+  status    String   // "UPLOADED"|"VERIFIED"|"REJECTED"
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  
+  deal      Deal     @relation(fields: [dealId], references: [id], onDelete: Cascade)
+  
+  @@index([dealId])
+  @@index([kind])
+}
+
+// ==================== Billing ====================
+
+model BillingAccount {
+  id        String   @id @default(cuid())
+  orgId     String   @unique
+  stripeId  String?  // Stripe customer ID
+  plan      String   // "STARTER"|"PRO"|"ENTERPRISE"
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  
+  org       Org      @relation(fields: [orgId], references: [id], onDelete: Cascade)
+}
+
+// ==================== Audit & Compliance ====================
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  orgId     String?
+  userId    String?
+  dealId    String?
+  action    String   // "DEAL_CREATED"|"DOC_SIGNED"|"EVIDENCE_UPLOADED"|"PAYOUT_INITIATED"|"MARKED_PAID"|"DISPUTED"|etc
+  meta      Json?    // arbitrary context
+  createdAt DateTime @default(now())
+  
+  org       Org?     @relation(fields: [orgId], references: [id], onDelete: SetNull)
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  deal      Deal?    @relation(fields: [dealId], references: [id], onDelete: SetNull)
+  
+  @@index([orgId])
+  @@index([userId])
+  @@index([dealId])
+  @@index([action])
+}
